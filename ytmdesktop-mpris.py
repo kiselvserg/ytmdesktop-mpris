@@ -229,23 +229,31 @@ class MPRISPlayer(dbus.service.Object):
     def _safe_emit_props(self, changed_props: dict, full_signal: bool = False):
         """Emit PropertiesChanged from mainloop thread via GLib.idle_add"""
         def _emit():
-            self.PropertiesChanged(
-                "org.mpris.MediaPlayer2.Player",
-                changed_props,
-                []
-            )
+            try:
+                self.PropertiesChanged(
+                    "org.mpris.MediaPlayer2.Player",
+                    changed_props,
+                    []
+                )
+            except Exception as e:
+                logger.error(f"Failed to emit PropertiesChanged: {e}")
             return False
         GLib.idle_add(_emit)
 
     def _send_pending_volume(self) -> bool:
-        """Send pending volume change after debounce delay. Called from mainloop thread."""
+        """Send pending volume change after debounce delay. Runs HTTP in a separate thread."""
         with self._state_lock:
             volume = self._pending_volume
             self._pending_volume = None
             self._volume_debounce_timer = 0
         if volume is not None:
             volume_int = int(volume * 100)
-            self._send_command({"command": "setVolume", "data": volume_int})
+            # HTTP request in a thread — don't block the GLib mainloop
+            threading.Thread(
+                target=self._send_command,
+                args=({"command": "setVolume", "data": volume_int},),
+                daemon=True,
+            ).start()
             with self._state_lock:
                 self._volume = volume
             self._safe_emit_props({"Volume": dbus.Double(volume)})
@@ -282,7 +290,7 @@ class MPRISPlayer(dbus.service.Object):
             new_status = "Stopped"
 
         new_volume = player.get("volume", 20) / 100.0
-        new_position = int(player.get("videoProgress", 0))
+        new_position = max(0, int(player.get("videoProgress", 0)))
         new_length = int(video_details.get("durationSeconds", 0) or 0)
         new_shuffle = queue.get("autoplay", False) if queue else False
         repeat_mode = queue.get("repeatMode", 0) if queue else 0
@@ -328,8 +336,8 @@ class MPRISPlayer(dbus.service.Object):
                 changed_props["Position"] = dbus.Int64(self._position * 1000000)
 
             if new_volume != self._volume:
-                # Don't overwrite volume if user is actively changing it (pending volume)
-                if self._pending_volume is not None:
+                # Don't overwrite volume if user is actively changing it
+                if self._pending_volume is not None and abs(new_volume - self._pending_volume) > 0.01:
                     logger.debug(f"Ignoring volume update from state: {new_volume} (pending: {self._pending_volume})")
                 else:
                     self._volume = new_volume
@@ -371,8 +379,9 @@ class MPRISPlayer(dbus.service.Object):
 
     def _connect_websocket(self):
         """Connect to ytmdesktop via Socket.IO for real-time state updates"""
-        token = self._get_token()
-        if not token:
+        if not self._token:
+            self._get_token()
+        if not self._token:
             logger.warning("No token available, falling back to polling")
             self._use_websocket = False
             threading.Thread(target=self._poll_track_info, daemon=True).start()
@@ -400,8 +409,8 @@ class MPRISPlayer(dbus.service.Object):
             except Exception as e:
                 logger.error(f"Error processing state update: {e}")
 
-        @self._sio.on("connect_error")
-        def on_connect_error(data):
+        @self._sio.event
+        def connect_error(data):
             logger.warning(f"WebSocket connection error: {data}")
             logger.info("Falling back to HTTP polling")
             self._use_websocket = False
@@ -413,7 +422,7 @@ class MPRISPlayer(dbus.service.Object):
                 self._sio.connect(
                     f"{self.ws_url}/api/v1/realtime",
                     transports=["websocket"],
-                    auth={"token": token},
+                    auth={"token": self._token},
                 )
                 # Fetch initial state once connected
                 self._fetch_initial_state()
@@ -768,7 +777,7 @@ def main():
         # Cancel pending volume debounce timer
         if player._volume_debounce_timer:
             GLib.source_remove(player._volume_debounce_timer)
-        if player._sio and player._sio.connected:
+        if player._sio:
             try:
                 player._sio.disconnect()
             except Exception:
