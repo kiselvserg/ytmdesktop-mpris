@@ -25,6 +25,12 @@ except ImportError:
     print("Please install requests: pip install requests")
     sys.exit(1)
 
+try:
+    import socketio
+except ImportError:
+    print("Please install socketio-client: pip install python-socketio[client]")
+    sys.exit(1)
+
 TOKEN_FILE = os.path.expanduser("~/.config/ytmdesktop-mpris.token")
 DEFAULT_COMPANION_PORT = 9863
 MPRIS_SERVICE_NAME = "org.mpris.MediaPlayer2.ytmdesktop_mpris"
@@ -65,10 +71,11 @@ def save_token(token):
 
 
 class MPRISPlayer(dbus.service.Object):
-    
+
     def __init__(self, bus_name, port: int, mainloop=None):
         self.port = port
         self.base_url = f"http://localhost:{port}"
+        self.ws_url = f"http://127.0.0.1:{port}"  # Use IPv4 to avoid DNS issues
         self.mainloop = mainloop
         self._volume: float = 0.5
         self._playback_status: str = "Stopped"
@@ -83,6 +90,10 @@ class MPRISPlayer(dbus.service.Object):
         self._shuffle: bool = False
         self._loop_status: str = "None"  # None, Track, Playlist
         self._initial_props_sent: bool = False  # track if initial signal was sent
+        self._use_websocket: bool = True  # prefer WebSocket over polling
+        self._sio = None  # Socket.IO client instance
+        self._last_update_time: float = 0  # throttle state updates
+        self._throttle_interval: float = 1.0  # min seconds between state updates
 
         dbus.service.Object.__init__(self, bus_name, MPRIS_OBJECT_PATH)
         logger.info("MPRISPlayer initialized")
@@ -91,8 +102,8 @@ class MPRISPlayer(dbus.service.Object):
         logger.info(f"Requesting initial auth (app: '{APP_NAME}', id: '{APP_ID}', v{APP_VERSION})...")
         self._request_auth()
 
-        # Send initial PropertiesChanged BEFORE polling to ensure GUI clients
-        # that connect before first poll get proper initial state
+        # Send initial PropertiesChanged BEFORE connecting to ensure GUI clients
+        # that connect early get proper initial state
         self.PropertiesChanged(
             "org.mpris.MediaPlayer2.Player",
             {
@@ -116,8 +127,11 @@ class MPRISPlayer(dbus.service.Object):
             []
         )
 
-        # Start background thread to poll track info only if we have a chance to auth
-        threading.Thread(target=self._poll_track_info, daemon=True).start()
+        # Try WebSocket first (preferred), fall back to polling
+        if self._use_websocket:
+            threading.Thread(target=self._connect_websocket, daemon=True).start()
+        else:
+            threading.Thread(target=self._poll_track_info, daemon=True).start()
 
     def _build_metadata(self):
         """Build MPRIS Metadata dictionary for plasmusic-toolbar compatibility"""
@@ -206,138 +220,261 @@ class MPRISPlayer(dbus.service.Object):
         if not self._token:
             self._token, self._token_time = load_token()
         return self._token
-    
+
+    def _process_state(self, data: dict):
+        """Process state update (from WebSocket or polling) and emit MPRIS signals"""
+        # Throttle: skip updates if too frequent (unless track/status changed)
+        now = time.time()
+        if now - self._last_update_time < self._throttle_interval:
+            # Still check for track change or status change to not skip important updates
+            player = data.get("player", {})
+            video = data.get("video", {})
+            track_state = player.get("trackState", 0)
+            new_status = "Playing" if track_state == 1 else "Paused"
+            video_details = video or {}
+            new_title = video_details.get("title", "") or ""
+            if not new_title and track_state == 0:
+                new_status = "Stopped"
+            if (new_title == self._track_title and new_status == self._playback_status):
+                return  # Skip — no meaningful change
+
+        self._last_update_time = now
+
+        logger.debug(f"State update: {json.dumps(data)[:500]}")
+
+        player = data.get("player", {})
+        video = data.get("video", {})
+        queue = player.get("queue", {})
+        queue_items = queue.get("items", []) if queue else []
+
+        # Use video field for track metadata - more reliable
+        video_details = video or {}
+        new_title = video_details.get("title", "") or ""
+        new_artist = video_details.get("author", "") or ""
+        new_album = video_details.get("album", "") or ""
+
+        # Get thumbnails from video or queue
+        thumbnails = video_details.get("thumbnails", [])
+        if not thumbnails and queue_items:
+            current_item = queue_items[0]
+            thumbnail_details = current_item.get("thumbnailDetails", {}) or current_item.get("thumbnail", {})
+            thumbnails = thumbnail_details.get("thumbnails", [])
+        new_art_url = thumbnails[-1].get("url", "") if thumbnails else ""
+
+        if new_title:
+            logger.info(f"Track: {new_title} - {new_artist}")
+
+        # Get playback state
+        track_state = player.get("trackState", 0)
+        new_status = "Playing" if track_state == 1 else "Paused"
+
+        # Get volume
+        new_volume = player.get("volume", 20) / 100.0
+
+        # Get position and length
+        video_progress = player.get("videoProgress", 0)
+        new_position = int(video_progress)
+        new_length = int(video_details.get("durationSeconds", 0) or 0)
+
+        # Get shuffle and loop status
+        new_shuffle = queue.get("autoplay", False) if queue else False
+        repeat_mode = queue.get("repeatMode", 0) if queue else 0
+        repeat_map = {0: "None", 1: "Playlist", 2: "Track"}
+        new_loop_status = repeat_map.get(repeat_mode, "None")
+
+        # Check for no track playing
+        if not new_title and track_state == 0:
+            new_status = "Stopped"
+
+        # Check if anything changed
+        changed_props = {}
+        if (new_title != self._track_title or
+            new_artist != self._track_artist or
+            new_status != self._playback_status):
+
+            self._track_title = new_title
+            self._track_artist = new_artist
+            self._track_album = new_album
+            self._track_art_url = new_art_url
+            self._playback_status = new_status
+            self._position = new_position
+            self._length = new_length
+
+            changed_props["Metadata"] = self._build_metadata()
+            changed_props["PlaybackStatus"] = dbus.String(self._playback_status)
+
+        if new_position != self._position:
+            self._position = new_position
+            changed_props["Position"] = dbus.Int64(self._position * 1000000)
+
+        if new_volume != self._volume:
+            self._volume = new_volume
+            changed_props["Volume"] = dbus.Double(self._volume)
+
+        if new_shuffle != self._shuffle:
+            self._shuffle = new_shuffle
+            changed_props["Shuffle"] = dbus.Boolean(self._shuffle)
+
+        if new_loop_status != self._loop_status:
+            self._loop_status = new_loop_status
+            changed_props["LoopStatus"] = dbus.String(self._loop_status)
+
+        # Emit PropertiesChanged if anything changed
+        if changed_props:
+            self.PropertiesChanged(
+                "org.mpris.MediaPlayer2.Player",
+                changed_props,
+                []
+            )
+
+        # On first successful update, send full initial signal so GUI clients
+        # that may have already connected get all properties including Can*
+        if not self._initial_props_sent:
+            self._initial_props_sent = True
+            logger.info("Sending initial PropertiesChanged signal to notify GUI clients")
+            self.PropertiesChanged(
+                "org.mpris.MediaPlayer2.Player",
+                {
+                    "CanControl": dbus.Boolean(True),
+                    "CanPlay": dbus.Boolean(True),
+                    "CanPause": dbus.Boolean(True),
+                    "CanStop": dbus.Boolean(True),
+                    "CanGoNext": dbus.Boolean(True),
+                    "CanGoPrevious": dbus.Boolean(True),
+                    "CanSeek": dbus.Boolean(True),
+                    "CanChangeVolume": dbus.Boolean(True),
+                    "PlaybackStatus": dbus.String(self._playback_status),
+                    "Metadata": self._build_metadata(),
+                    "Shuffle": dbus.Boolean(self._shuffle),
+                    "LoopStatus": dbus.String(self._loop_status),
+                    "Volume": dbus.Double(self._volume),
+                },
+                []
+            )
+
+    def _connect_websocket(self):
+        """Connect to ytmdesktop via Socket.IO for real-time state updates"""
+        token = self._get_token()
+        if not token:
+            logger.warning("No token available, falling back to polling")
+            self._use_websocket = False
+            threading.Thread(target=self._poll_track_info, daemon=True).start()
+            return
+
+        self._sio = socketio.Client(
+            reconnection=True,
+            reconnection_attempts=0,  # infinite reconnection
+            reconnection_delay=5,
+            reconnection_delay_max=30,
+        )
+
+        @self._sio.event
+        def connect():
+            logger.info("WebSocket connected to ytmdesktop realtime API")
+
+        @self._sio.event
+        def disconnect():
+            logger.warning("WebSocket disconnected from ytmdesktop")
+
+        @self._sio.event
+        def connect_error(data):
+            logger.warning(f"WebSocket connection error: {data}")
+            logger.info("Falling back to HTTP polling")
+            self._use_websocket = False
+            threading.Thread(target=self._poll_track_info, daemon=True).start()
+
+        @self._sio.on("state-update", namespace="/api/v1/realtime")
+        def on_state_update(data):
+            try:
+                self._process_state(data)
+            except Exception as e:
+                logger.error(f"Error processing state update: {e}")
+
+        @self._sio.event
+        def connect():
+            logger.info("WebSocket connected to ytmdesktop realtime API")
+
+        @self._sio.event
+        def disconnect():
+            logger.warning("WebSocket disconnected from ytmdesktop")
+
+        @self._sio.on("connect", namespace="/api/v1/realtime")
+        def on_namespace_connect():
+            logger.info("WebSocket connected to namespace /api/v1/realtime")
+            # Fetch initial state via HTTP since WebSocket doesn't send current state on connect
+            self._fetch_initial_state()
+
+        @self._sio.on("disconnect", namespace="/api/v1/realtime")
+        def on_namespace_disconnect():
+            logger.warning("WebSocket disconnected from namespace /api/v1/realtime")
+
+        while True:
+            try:
+                # Use 127.0.0.1 instead of localhost to avoid IPv6 DNS issues
+                # IMPORTANT: connect to base URL, specify namespace separately
+                # ytmdesktop immediately disconnects default namespace connections
+                logger.info(f"Connecting to WebSocket at {self.ws_url}, namespace /api/v1/realtime")
+                self._sio.connect(
+                    self.ws_url,
+                    transports=["websocket"],
+                    auth={"token": token},
+                    namespaces=["/api/v1/realtime"],
+                )
+                self._sio.wait()
+            except Exception as e:
+                logger.warning(f"WebSocket error: {e}")
+                logger.info("Falling back to HTTP polling")
+                self._use_websocket = False
+                threading.Thread(target=self._poll_track_info, daemon=True).start()
+                return
+
+    def _fetch_initial_state(self):
+        """Fetch current state via HTTP (called once on WebSocket connect)"""
+        try:
+            token = self._get_token()
+            headers = {}
+            if token:
+                headers["Authorization"] = token
+            response = requests.get(
+                f"{self.base_url}/api/v1/state",
+                headers=headers,
+                timeout=5,
+            )
+            if response.status_code == 200:
+                data = response.json()
+                self._process_state(data)
+            else:
+                logger.warning(f"Initial state fetch failed: {response.status_code}")
+        except Exception as e:
+            logger.warning(f"Initial state fetch error: {e}")
+
     def _poll_track_info(self):
-        """Poll ytmdesktop for current track info"""
+        """Poll ytmdesktop for current track info (fallback method)"""
+        logger.info("Starting HTTP polling (5s interval)")
         while True:
             try:
                 token = self._get_token()
                 headers = {}
                 if token:
                     headers["Authorization"] = token
-                
+
                 response = requests.get(
                     f"{self.base_url}/api/v1/state",
                     headers=headers,
                     timeout=5,
                 )
-                
+
                 logger.debug(f"State poll status: {response.status_code}")
-                
+
                 if response.status_code == 200:
                     data = response.json()
-                    logger.debug(f"API Response: {json.dumps(data)[:500]}")
-                    
-                    player = data.get("player", {})
-                    video = data.get("video", {})
-                    queue = player.get("queue", {})
-                    queue_items = queue.get("items", [])
-                    
-                    # Use video field for track metadata - more reliable
-                    video_details = video or {}
-                    new_title = video_details.get("title", "") or ""
-                    new_artist = video_details.get("author", "") or ""
-                    new_album = video_details.get("album", "") or ""
-                    
-                    # Get thumbnails from video or queue
-                    thumbnails = video_details.get("thumbnails", [])
-                    if not thumbnails and queue_items:
-                        current_item = queue_items[0]
-                        thumbnail_details = current_item.get("thumbnailDetails", {}) or current_item.get("thumbnail", {})
-                        thumbnails = thumbnail_details.get("thumbnails", [])
-                    new_art_url = thumbnails[-1].get("url", "") if thumbnails else ""
-                    
-                    logger.info(f"Track: {new_title} - {new_artist}")
-                    
-                    # Get playback state
-                    track_state = player.get("trackState", 0)
-                    new_status = "Playing" if track_state == 1 else "Paused"
-                    
-                    # Get volume
-                    self._volume = player.get("volume", 20) / 100.0
+                    self._process_state(data)
 
-                    # Get position and length
-                    video_progress = player.get("videoProgress", 0)
-                    new_position = int(video_progress)
-                    new_length = int(video_details.get("durationSeconds", 0) or 0)
-
-                    # Get shuffle and loop status
-                    new_shuffle = queue.get("autoplay", False)
-                    repeat_mode = queue.get("repeatMode", 0)
-                    repeat_map = {0: "None", 1: "Playlist", 2: "Track"}
-                    new_loop_status = repeat_map.get(repeat_mode, "None")
-
-                    # Check for no track playing
-                    if not new_title and track_state == 0:
-                        new_status = "Stopped"
-
-                    # Check if anything changed
-                    changed_props = {}
-                    if (new_title != self._track_title or
-                        new_artist != self._track_artist or
-                        new_status != self._playback_status):
-
-                        self._track_title = new_title
-                        self._track_artist = new_artist
-                        self._track_album = new_album
-                        self._track_art_url = new_art_url
-                        self._playback_status = new_status
-                        self._position = new_position
-                        self._length = new_length
-
-                        changed_props["Metadata"] = self._build_metadata()
-                        changed_props["PlaybackStatus"] = dbus.String(self._playback_status)
-
-                    if new_position != self._position:
-                        self._position = new_position
-                        changed_props["Position"] = dbus.Int64(self._position * 1000000)
-
-                    if new_shuffle != self._shuffle:
-                        self._shuffle = new_shuffle
-                        changed_props["Shuffle"] = dbus.Boolean(self._shuffle)
-
-                    if new_loop_status != self._loop_status:
-                        self._loop_status = new_loop_status
-                        changed_props["LoopStatus"] = dbus.String(self._loop_status)
-
-                    # Emit PropertiesChanged if anything changed
-                    if changed_props:
-                        self.PropertiesChanged(
-                            "org.mpris.MediaPlayer2.Player",
-                            changed_props,
-                            []
-                        )
-
-                    # On first successful poll, send full initial signal so GUI clients
-                    # that may have already connected get all properties including Can*
-                    if not self._initial_props_sent:
-                        self._initial_props_sent = True
-                        logger.info("Sending initial PropertiesChanged signal to notify GUI clients")
-                        self.PropertiesChanged(
-                            "org.mpris.MediaPlayer2.Player",
-                            {
-                                "CanControl": dbus.Boolean(True),
-                                "CanPlay": dbus.Boolean(True),
-                                "CanPause": dbus.Boolean(True),
-                                "CanStop": dbus.Boolean(True),
-                                "CanGoNext": dbus.Boolean(True),
-                                "CanGoPrevious": dbus.Boolean(True),
-                                "CanSeek": dbus.Boolean(True),
-                                "CanChangeVolume": dbus.Boolean(True),
-                                "PlaybackStatus": dbus.String(self._playback_status),
-                                "Metadata": self._build_metadata(),
-                                "Shuffle": dbus.Boolean(self._shuffle),
-                                "LoopStatus": dbus.String(self._loop_status),
-                                "Volume": dbus.Double(self._volume),
-                            },
-                            []
-                        )
-                        
             except Exception as e:
                 logger.debug(f"Poll error: {e}")
-            
+
             time.sleep(5)  # 5 seconds - matches rate limit
-    
+
     @dbus.service.method("org.mpris.MediaPlayer2.Player", in_signature="", out_signature="")
     def Play(self):
         logger.info("Play")
@@ -385,7 +522,7 @@ class MPRISPlayer(dbus.service.Object):
             {"PlaybackStatus": dbus.String(self._playback_status)},
             []
         )
-    
+
     @dbus.service.method("org.mpris.MediaPlayer2.Player", in_signature="", out_signature="")
     def Next(self):
         logger.info("Next")
@@ -405,38 +542,38 @@ class MPRISPlayer(dbus.service.Object):
             {"Metadata": self._build_metadata()},
             []
         )
-    
+
     @dbus.service.method("org.mpris.MediaPlayer2.Player", in_signature="d", out_signature="d")
     def Volume(self, volume: float) -> float:
         logger.info(f"Volume set to: {volume}")
-        
+
         if volume < 0:
             volume = 0
         if volume > 1:
             volume = 1
-            
+
         self._volume = volume
         volume_int = int(volume * 100)
         self._send_command({"command": "setVolume", "data": volume_int})
-        
+
         self.PropertiesChanged(
             "org.mpris.MediaPlayer2.Player",
             {"Volume": dbus.Double(volume)},
             []
         )
-        
+
         return volume
-    
+
     @dbus.service.method("org.mpris.MediaPlayer2.Player", in_signature="d", out_signature="d")
     def ChangeVolume(self, volume: float) -> float:
         logger.info(f"ChangeVolume: {volume}")
-        
+
         new_volume = self._volume + volume
         if new_volume < 0:
             new_volume = 0
         if new_volume > 1:
             new_volume = 1
-            
+
         return self.Volume(new_volume)
 
     @dbus.service.method("org.mpris.MediaPlayer2.Player", in_signature="x", out_signature="")
@@ -477,7 +614,7 @@ class MPRISPlayer(dbus.service.Object):
     @dbus.service.method("org.mpris.MediaPlayer2.Player", in_signature="", out_signature="")
     def Raise(self):
         logger.info("Raise")
-    
+
     @dbus.service.method("org.freedesktop.DBus.Properties", in_signature="ssv", out_signature="")
     def Set(self, interface: str, prop: str, value):
         logger.info(f"Set {interface}.{prop} = {value}")
@@ -517,14 +654,14 @@ class MPRISPlayer(dbus.service.Object):
                     )
             except Exception as e:
                 logger.warning(f"Failed to set LoopStatus: {e}")
-    
+
     @dbus.service.method("org.freedesktop.DBus.Properties", in_signature="ss", out_signature="v")
     def Get(self, interface: str, prop: str):
         all_props = self.GetAll(interface)
         if prop in all_props:
             return all_props[prop]
         return dbus.String("")
-    
+
     @dbus.service.method("org.freedesktop.DBus.Properties", in_signature="s", out_signature="a{sv}")
     def GetAll(self, interface: str):
         if interface == "org.mpris.MediaPlayer2.Player":
@@ -557,19 +694,19 @@ class MPRISPlayer(dbus.service.Object):
             }
             return dbus.Dictionary(props, signature="sv")
         return dbus.Dictionary(signature="sv")
-    
+
     @dbus.service.signal("org.freedesktop.DBus.Properties", signature="sa{sv}as")
     def PropertiesChanged(self, interface: str, changed: dict, invalidated: list):
         pass
-    
+
     def _send_command(self, command: dict):
         # Get fresh token before each command
         token = self._get_token()
-        
+
         headers = {}
         if token:
             headers["Authorization"] = token
-            
+
         try:
             response = requests.post(
                 f"{self.base_url}/api/v1/command",
@@ -594,6 +731,7 @@ def main():
     parser.add_argument("--port", type=int, default=DEFAULT_COMPANION_PORT, help="Companion Server port")
     parser.add_argument("--service-name", default=MPRIS_SERVICE_NAME, help="MPRIS service name")
     parser.add_argument("-v", "--verbose", action="store_true", help="Verbose logging")
+    parser.add_argument("--poll", action="store_true", help="Use HTTP polling instead of WebSocket")
     args = parser.parse_args()
 
     if args.verbose:
@@ -615,19 +753,36 @@ def main():
     mainloop = GLib.MainLoop()
 
     player = MPRISPlayer(bus_name, args.port, mainloop=mainloop)
-    logger.info("MPRIS player object created")
 
+    # Force polling mode if requested
+    if args.poll:
+        player._use_websocket = False
+        threading.Thread(target=player._poll_track_info, daemon=True).start()
+
+    logger.info("MPRIS player object created")
     logger.info("MPRIS bridge started!")
-    logger.info(f"Use 'playerctl --player=ytmdesktop-mpris-bridge status' to test")
-    
+    logger.info(f"Use 'playerctl --player=ytmdesktop_mpris status' to test")
+
     def signal_handler(sig, frame):
         logger.info("Shutting down...")
+        if player._sio:
+            try:
+                player._sio.disconnect()
+            except Exception:
+                pass
         mainloop.quit()
-    
+
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)
-    
-    mainloop.run()
+
+    try:
+        mainloop.run()
+    except KeyboardInterrupt:
+        logger.info("KeyboardInterrupt received, shutting down")
+    except Exception as e:
+        logger.error(f"Mainloop error: {e}")
+
+    logger.info("Goodbye!")
 
 
 if __name__ == "__main__":

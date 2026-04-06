@@ -18,22 +18,27 @@ MPRIS-мост для [YouTube Music Desktop App](https://github.com/ytmdesktop/
 - `dbus-python`
 - `PyGObject` (gi.repository)
 - `requests`
+- `python-socketio[client]` (для обновлений через WebSocket)
 
 ### Установка
 
 ```bash
 # Ubuntu/Debian
-sudo apt install python3-dbus python3-gi python3-requests
+sudo apt install python3-dbus python3-gi python3-requests python3-pip
+pip install python-socketio[client]
 
 # или через pip
-pip install dbus-python PyGObject requests
+pip install dbus-python PyGObject requests python-socketio[client]
 ```
 
 ## Запуск
 
 ```bash
-# Базовый запуск
+# Базовый запуск (WebSocket с fallback на polling)
 python3 ytmdesktop-mpris.py
+
+# Принудительный HTTP polling вместо WebSocket
+python3 ytmdesktop-mpris.py --poll
 
 # С указанием порта
 python3 ytmdesktop-mpris.py --port 9863
@@ -49,6 +54,7 @@ python3 ytmdesktop-mpris.py -v
 | `--port` | Порт Companion API ytmdesktop | `9863` |
 | `--service-name` | Имя MPRIS сервиса | `org.mpris.MediaPlayer2.ytmdesktop_mpris` |
 | `-v, --verbose` | Подробное логирование | `False` |
+| `--poll` | Принудительный HTTP polling вместо WebSocket | `False` |
 
 ## Использование
 
