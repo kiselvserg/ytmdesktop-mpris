@@ -85,20 +85,23 @@ class MPRISPlayer(dbus.service.Object):
         self._track_artist: str = ""
         self._track_album: str = ""
         self._track_art_url: str = ""
+        self._track_id: str = ""  # video.id for unique mpris:trackid
         self._position: int = 0
         self._length: int = 0
         self._shuffle: bool = False
-        self._loop_status: str = "None"  # None, Track, Playlist
-        self._initial_props_sent: bool = False  # track if initial signal was sent
-        self._use_websocket: bool = True  # prefer WebSocket over polling
-        self._sio = None  # Socket.IO client instance
-        self._last_update_time: float = 0  # throttle state updates
-        self._throttle_interval: float = 1.0  # min seconds between state updates
+        self._loop_status: str = "None"
+        self._initial_props_sent: bool = False
+        self._use_websocket: bool = True
+        self._sio = None
+        self._last_update_time: float = 0
+        self._throttle_interval: float = 2.0
+        self._state_lock = threading.Lock()  # protect shared state from concurrent access
+        self._volume_debounce_timer: int = 0  # GLib timeout source ID
+        self._pending_volume: float = None  # pending volume change to send
 
         dbus.service.Object.__init__(self, bus_name, MPRIS_OBJECT_PATH)
         logger.info("MPRISPlayer initialized")
 
-        # Request auth immediately on startup
         logger.info(f"Requesting initial auth (app: '{APP_NAME}', id: '{APP_ID}', v{APP_VERSION})...")
         self._request_auth()
 
@@ -127,7 +130,6 @@ class MPRISPlayer(dbus.service.Object):
             []
         )
 
-        # Try WebSocket first (preferred), fall back to polling
         if self._use_websocket:
             threading.Thread(target=self._connect_websocket, daemon=True).start()
         else:
@@ -147,23 +149,26 @@ class MPRISPlayer(dbus.service.Object):
             metadata["mpris:artUrl"] = dbus.String(self._track_art_url)
         if self._length > 0:
             metadata["mpris:length"] = dbus.Int64(self._length * 1000000)
-        metadata["mpris:trackid"] = dbus.ObjectPath(
-            "/org/mpris/MediaPlayer2/Track/1" if self._track_title else "/org/mpris/MediaPlayer2/Track/0"
-        )
+        # Use video.id for unique trackid, fallback to deterministic path
+        if self._track_id:
+            # D-Bus object path only allows [A-Za-z0-9_] — replace all others
+            safe_id = "".join(c if c.isalnum() or c == "_" else "_" for c in self._track_id)
+            metadata["mpris:trackid"] = dbus.ObjectPath(f"/org/mpris/MediaPlayer2/Track/{safe_id}")
+        else:
+            metadata["mpris:trackid"] = dbus.ObjectPath(
+                "/org/mpris/MediaPlayer2/Track/1" if self._track_title else "/org/mpris/MediaPlayer2/Track/0"
+            )
         return dbus.Dictionary(metadata, signature="sv")
 
     def _request_auth(self):
         """Request auth token from ytmdesktop (called on startup)"""
-        # Try to load saved token
         if not self._token:
             self._token, self._token_time = load_token()
 
-        # If we have a saved token, use it — ytmdesktop tokens are persistent
         if self._token:
             logger.info(f"Using saved token (age: {time.time() - self._token_time:.0f}s)")
             return self._token
 
-        # No token exists — request new one
         logger.info("No saved token found, requesting authorization...")
         for attempt in range(3):
             try:
@@ -221,37 +226,47 @@ class MPRISPlayer(dbus.service.Object):
             self._token, self._token_time = load_token()
         return self._token
 
+    def _safe_emit_props(self, changed_props: dict, full_signal: bool = False):
+        """Emit PropertiesChanged from mainloop thread via GLib.idle_add"""
+        def _emit():
+            self.PropertiesChanged(
+                "org.mpris.MediaPlayer2.Player",
+                changed_props,
+                []
+            )
+            return False
+        GLib.idle_add(_emit)
+
+    def _send_pending_volume(self) -> bool:
+        """Send pending volume change after debounce delay. Called from mainloop thread."""
+        with self._state_lock:
+            volume = self._pending_volume
+            self._pending_volume = None
+            self._volume_debounce_timer = 0
+        if volume is not None:
+            volume_int = int(volume * 100)
+            self._send_command({"command": "setVolume", "data": volume_int})
+            with self._state_lock:
+                self._volume = volume
+            self._safe_emit_props({"Volume": dbus.Double(volume)})
+        return False  # don't repeat
+
     def _process_state(self, data: dict):
         """Process state update (from WebSocket or polling) and emit MPRIS signals"""
-        # Throttle: skip updates if too frequent (unless track/status changed)
         now = time.time()
-        if now - self._last_update_time < self._throttle_interval:
-            # Still check for track change or status change to not skip important updates
-            player = data.get("player", {})
-            video = data.get("video", {})
-            track_state = player.get("trackState", 0)
-            new_status = "Playing" if track_state == 1 else "Paused"
-            video_details = video or {}
-            new_title = video_details.get("title", "") or ""
-            if not new_title and track_state == 0:
-                new_status = "Stopped"
-            if (new_title == self._track_title and new_status == self._playback_status):
-                return  # Skip — no meaningful change
+        throttled = now - self._last_update_time < self._throttle_interval
 
-        self._last_update_time = now
-
-        logger.debug(f"State update: {json.dumps(data)[:500]}")
-
+        # Parse incoming data outside the lock for clarity
         player = data.get("player", {})
         video = data.get("video", {})
         queue = player.get("queue", {})
         queue_items = queue.get("items", []) if queue else []
 
-        # Use video field for track metadata - more reliable
         video_details = video or {}
         new_title = video_details.get("title", "") or ""
         new_artist = video_details.get("author", "") or ""
         new_album = video_details.get("album", "") or ""
+        new_track_id = video_details.get("id", "") or ""
 
         # Get thumbnails from video or queue
         thumbnails = video_details.get("thumbnails", [])
@@ -261,80 +276,83 @@ class MPRISPlayer(dbus.service.Object):
             thumbnails = thumbnail_details.get("thumbnails", [])
         new_art_url = thumbnails[-1].get("url", "") if thumbnails else ""
 
-        if new_title:
-            logger.info(f"Track: {new_title} - {new_artist}")
-
-        # Get playback state
         track_state = player.get("trackState", 0)
         new_status = "Playing" if track_state == 1 else "Paused"
+        if not new_title and track_state == 0:
+            new_status = "Stopped"
 
-        # Get volume
         new_volume = player.get("volume", 20) / 100.0
-
-        # Get position and length
-        video_progress = player.get("videoProgress", 0)
-        new_position = int(video_progress)
+        new_position = int(player.get("videoProgress", 0))
         new_length = int(video_details.get("durationSeconds", 0) or 0)
-
-        # Get shuffle and loop status
         new_shuffle = queue.get("autoplay", False) if queue else False
         repeat_mode = queue.get("repeatMode", 0) if queue else 0
         repeat_map = {0: "None", 1: "Playlist", 2: "Track"}
         new_loop_status = repeat_map.get(repeat_mode, "None")
 
-        # Check for no track playing
-        if not new_title and track_state == 0:
-            new_status = "Stopped"
+        with self._state_lock:
+            if throttled:
+                # Even when throttled, check for important changes
+                track_changed = (new_title != self._track_title or new_status != self._playback_status)
+                if track_changed:
+                    pass  # will process below
+                else:
+                    # Skip — no meaningful change, but still update position
+                    if new_position != self._position:
+                        self._position = new_position
+                        self._safe_emit_props({"Position": dbus.Int64(self._position * 1000000)})
+                    return
 
-        # Check if anything changed
-        changed_props = {}
-        if (new_title != self._track_title or
-            new_artist != self._track_artist or
-            new_status != self._playback_status):
+            self._last_update_time = now
 
-            self._track_title = new_title
-            self._track_artist = new_artist
-            self._track_album = new_album
-            self._track_art_url = new_art_url
-            self._playback_status = new_status
-            self._position = new_position
-            self._length = new_length
+            # Log track info only when not throttled (avoid spam)
+            if new_title:
+                logger.info(f"Track: {new_title} - {new_artist}")
 
-            changed_props["Metadata"] = self._build_metadata()
-            changed_props["PlaybackStatus"] = dbus.String(self._playback_status)
+            # Update state under lock
+            changed_props = {}
+            if new_title != self._track_title or new_artist != self._track_artist or new_status != self._playback_status:
+                self._track_title = new_title
+                self._track_artist = new_artist
+                self._track_album = new_album
+                self._track_art_url = new_art_url
+                self._track_id = new_track_id
+                self._playback_status = new_status
+                self._position = new_position
+                self._length = new_length
+                changed_props["Metadata"] = self._build_metadata()
+                changed_props["PlaybackStatus"] = dbus.String(self._playback_status)
 
-        if new_position != self._position:
-            self._position = new_position
-            changed_props["Position"] = dbus.Int64(self._position * 1000000)
+            # Always update position if changed (even when throttled)
+            if new_position != self._position:
+                self._position = new_position
+                changed_props["Position"] = dbus.Int64(self._position * 1000000)
 
-        if new_volume != self._volume:
-            self._volume = new_volume
-            changed_props["Volume"] = dbus.Double(self._volume)
+            if new_volume != self._volume:
+                # Don't overwrite volume if user is actively changing it (pending volume)
+                if self._pending_volume is not None:
+                    logger.debug(f"Ignoring volume update from state: {new_volume} (pending: {self._pending_volume})")
+                else:
+                    self._volume = new_volume
+                    changed_props["Volume"] = dbus.Double(self._volume)
 
-        if new_shuffle != self._shuffle:
-            self._shuffle = new_shuffle
-            changed_props["Shuffle"] = dbus.Boolean(self._shuffle)
+            if new_shuffle != self._shuffle:
+                self._shuffle = new_shuffle
+                changed_props["Shuffle"] = dbus.Boolean(self._shuffle)
 
-        if new_loop_status != self._loop_status:
-            self._loop_status = new_loop_status
-            changed_props["LoopStatus"] = dbus.String(self._loop_status)
+            if new_loop_status != self._loop_status:
+                self._loop_status = new_loop_status
+                changed_props["LoopStatus"] = dbus.String(self._loop_status)
 
-        # Emit PropertiesChanged if anything changed
+        # Emit signals from mainloop thread
         if changed_props:
-            self.PropertiesChanged(
-                "org.mpris.MediaPlayer2.Player",
-                changed_props,
-                []
-            )
+            self._safe_emit_props(changed_props)
 
-        # On first successful update, send full initial signal so GUI clients
-        # that may have already connected get all properties including Can*
+        # On first successful update, send full initial signal
         if not self._initial_props_sent:
             self._initial_props_sent = True
             logger.info("Sending initial PropertiesChanged signal to notify GUI clients")
-            self.PropertiesChanged(
-                "org.mpris.MediaPlayer2.Player",
-                {
+            with self._state_lock:
+                full_props = {
                     "CanControl": dbus.Boolean(True),
                     "CanPlay": dbus.Boolean(True),
                     "CanPause": dbus.Boolean(True),
@@ -348,9 +366,8 @@ class MPRISPlayer(dbus.service.Object):
                     "Shuffle": dbus.Boolean(self._shuffle),
                     "LoopStatus": dbus.String(self._loop_status),
                     "Volume": dbus.Double(self._volume),
-                },
-                []
-            )
+                }
+            self._safe_emit_props(full_props, full_signal=True)
 
     def _connect_websocket(self):
         """Connect to ytmdesktop via Socket.IO for real-time state updates"""
@@ -363,7 +380,7 @@ class MPRISPlayer(dbus.service.Object):
 
         self._sio = socketio.Client(
             reconnection=True,
-            reconnection_attempts=0,  # infinite reconnection
+            reconnection_attempts=10,  # limit reconnection attempts
             reconnection_delay=5,
             reconnection_delay_max=30,
         )
@@ -376,13 +393,6 @@ class MPRISPlayer(dbus.service.Object):
         def disconnect():
             logger.warning("WebSocket disconnected from ytmdesktop")
 
-        @self._sio.event
-        def connect_error(data):
-            logger.warning(f"WebSocket connection error: {data}")
-            logger.info("Falling back to HTTP polling")
-            self._use_websocket = False
-            threading.Thread(target=self._poll_track_info, daemon=True).start()
-
         @self._sio.on("state-update", namespace="/api/v1/realtime")
         def on_state_update(data):
             try:
@@ -390,36 +400,23 @@ class MPRISPlayer(dbus.service.Object):
             except Exception as e:
                 logger.error(f"Error processing state update: {e}")
 
-        @self._sio.event
-        def connect():
-            logger.info("WebSocket connected to ytmdesktop realtime API")
-
-        @self._sio.event
-        def disconnect():
-            logger.warning("WebSocket disconnected from ytmdesktop")
-
-        @self._sio.on("connect", namespace="/api/v1/realtime")
-        def on_namespace_connect():
-            logger.info("WebSocket connected to namespace /api/v1/realtime")
-            # Fetch initial state via HTTP since WebSocket doesn't send current state on connect
-            self._fetch_initial_state()
-
-        @self._sio.on("disconnect", namespace="/api/v1/realtime")
-        def on_namespace_disconnect():
-            logger.warning("WebSocket disconnected from namespace /api/v1/realtime")
+        @self._sio.on("connect_error")
+        def on_connect_error(data):
+            logger.warning(f"WebSocket connection error: {data}")
+            logger.info("Falling back to HTTP polling")
+            self._use_websocket = False
+            threading.Thread(target=self._poll_track_info, daemon=True).start()
 
         while True:
             try:
-                # Use 127.0.0.1 instead of localhost to avoid IPv6 DNS issues
-                # IMPORTANT: connect to base URL, specify namespace separately
-                # ytmdesktop immediately disconnects default namespace connections
-                logger.info(f"Connecting to WebSocket at {self.ws_url}, namespace /api/v1/realtime")
+                logger.info(f"Connecting to WebSocket at {self.ws_url}/api/v1/realtime")
                 self._sio.connect(
-                    self.ws_url,
+                    f"{self.ws_url}/api/v1/realtime",
                     transports=["websocket"],
                     auth={"token": token},
-                    namespaces=["/api/v1/realtime"],
                 )
+                # Fetch initial state once connected
+                self._fetch_initial_state()
                 self._sio.wait()
             except Exception as e:
                 logger.warning(f"WebSocket error: {e}")
@@ -473,39 +470,42 @@ class MPRISPlayer(dbus.service.Object):
             except Exception as e:
                 logger.debug(f"Poll error: {e}")
 
-            time.sleep(5)  # 5 seconds - matches rate limit
+            time.sleep(5)
 
     @dbus.service.method("org.mpris.MediaPlayer2.Player", in_signature="", out_signature="")
     def Play(self):
         logger.info("Play")
-        self._playback_status = "Playing"
+        with self._state_lock:
+            self._playback_status = "Playing"
         self._send_command({"command": "play"})
         self.PropertiesChanged(
             "org.mpris.MediaPlayer2.Player",
-            {"PlaybackStatus": dbus.String(self._playback_status)},
+            {"PlaybackStatus": dbus.String("Playing")},
             []
         )
 
     @dbus.service.method("org.mpris.MediaPlayer2.Player", in_signature="", out_signature="")
     def Pause(self):
         logger.info("Pause")
-        self._playback_status = "Paused"
+        with self._state_lock:
+            self._playback_status = "Paused"
         self._send_command({"command": "pause"})
         self.PropertiesChanged(
             "org.mpris.MediaPlayer2.Player",
-            {"PlaybackStatus": dbus.String(self._playback_status)},
+            {"PlaybackStatus": dbus.String("Paused")},
             []
         )
 
     @dbus.service.method("org.mpris.MediaPlayer2.Player", in_signature="", out_signature="")
     def PlayPause(self):
         logger.info("PlayPause")
-        if self._playback_status == "Playing":
-            self._playback_status = "Paused"
-            self._send_command({"command": "pause"})
-        else:
-            self._playback_status = "Playing"
-            self._send_command({"command": "playPause"})
+        with self._state_lock:
+            if self._playback_status == "Playing":
+                self._playback_status = "Paused"
+                self._send_command({"command": "pause"})
+            else:
+                self._playback_status = "Playing"
+                self._send_command({"command": "playPause"})
         self.PropertiesChanged(
             "org.mpris.MediaPlayer2.Player",
             {"PlaybackStatus": dbus.String(self._playback_status)},
@@ -515,11 +515,12 @@ class MPRISPlayer(dbus.service.Object):
     @dbus.service.method("org.mpris.MediaPlayer2.Player", in_signature="", out_signature="")
     def Stop(self):
         logger.info("Stop")
-        self._playback_status = "Stopped"
+        with self._state_lock:
+            self._playback_status = "Stopped"
         self._send_command({"command": "pause"})
         self.PropertiesChanged(
             "org.mpris.MediaPlayer2.Player",
-            {"PlaybackStatus": dbus.String(self._playback_status)},
+            {"PlaybackStatus": dbus.String("Stopped")},
             []
         )
 
@@ -527,34 +528,30 @@ class MPRISPlayer(dbus.service.Object):
     def Next(self):
         logger.info("Next")
         self._send_command({"command": "next"})
-        self.PropertiesChanged(
-            "org.mpris.MediaPlayer2.Player",
-            {"Metadata": self._build_metadata()},
-            []
-        )
 
     @dbus.service.method("org.mpris.MediaPlayer2.Player", in_signature="", out_signature="")
     def Previous(self):
         logger.info("Previous")
         self._send_command({"command": "previous"})
-        self.PropertiesChanged(
-            "org.mpris.MediaPlayer2.Player",
-            {"Metadata": self._build_metadata()},
-            []
-        )
 
     @dbus.service.method("org.mpris.MediaPlayer2.Player", in_signature="d", out_signature="d")
     def Volume(self, volume: float) -> float:
-        logger.info(f"Volume set to: {volume}")
-
         if volume < 0:
             volume = 0
         if volume > 1:
             volume = 1
 
-        self._volume = volume
-        volume_int = int(volume * 100)
-        self._send_command({"command": "setVolume", "data": volume_int})
+        logger.info(f"Volume set to: {volume}")
+
+        # Update local state immediately so UI reflects change
+        with self._state_lock:
+            self._volume = volume
+            self._pending_volume = volume
+
+        # Debounce: cancel existing timer, set new one for 150ms
+        if self._volume_debounce_timer:
+            GLib.source_remove(self._volume_debounce_timer)
+        self._volume_debounce_timer = GLib.timeout_add(150, self._send_pending_volume)
 
         self.PropertiesChanged(
             "org.mpris.MediaPlayer2.Player",
@@ -568,7 +565,8 @@ class MPRISPlayer(dbus.service.Object):
     def ChangeVolume(self, volume: float) -> float:
         logger.info(f"ChangeVolume: {volume}")
 
-        new_volume = self._volume + volume
+        with self._state_lock:
+            new_volume = self._volume + volume
         if new_volume < 0:
             new_volume = 0
         if new_volume > 1:
@@ -579,14 +577,16 @@ class MPRISPlayer(dbus.service.Object):
     @dbus.service.method("org.mpris.MediaPlayer2.Player", in_signature="x", out_signature="")
     def Seek(self, offset: int):
         """Seek by offset in microseconds (can be negative)"""
-        offset_sec = offset / 1000000
-        new_position = self._position + offset_sec
-        if new_position < 0:
-            new_position = 0
-        if self._length > 0 and new_position > self._length:
-            new_position = self._length
+        with self._state_lock:
+            offset_sec = offset / 1000000
+            new_position = self._position + offset_sec
+            if new_position < 0:
+                new_position = 0
+            if self._length > 0 and new_position > self._length:
+                new_position = self._length
+            self._position = int(new_position)
+
         logger.info(f"Seek: offset={offset_sec:.1f}s, new_position={new_position:.1f}s")
-        self._position = int(new_position)
         self._send_command({"command": "seekTo", "data": new_position})
         self.PropertiesChanged(
             "org.mpris.MediaPlayer2.Player",
@@ -603,8 +603,9 @@ class MPRISPlayer(dbus.service.Object):
         if self._length > 0 and position_sec > self._length:
             position_sec = self._length
         logger.info(f"SetPosition: {position_sec:.1f}s")
+        with self._state_lock:
+            self._position = int(position_sec)
         self._send_command({"command": "seekTo", "data": position_sec})
-        self._position = int(position_sec)
         self.PropertiesChanged(
             "org.mpris.MediaPlayer2.Player",
             {"Position": dbus.Int64(position)},
@@ -630,7 +631,8 @@ class MPRISPlayer(dbus.service.Object):
 
         elif prop == "Shuffle":
             try:
-                self._shuffle = bool(value)
+                with self._state_lock:
+                    self._shuffle = bool(value)
                 self._send_command({"command": "shuffle"})
                 self.PropertiesChanged(
                     "org.mpris.MediaPlayer2.Player",
@@ -645,7 +647,8 @@ class MPRISPlayer(dbus.service.Object):
                 status = str(value)
                 loop_map = {"None": 0, "Playlist": 1, "Track": 2}
                 if status in loop_map:
-                    self._loop_status = status
+                    with self._state_lock:
+                        self._loop_status = status
                     self._send_command({"command": "repeatMode", "data": loop_map[status]})
                     self.PropertiesChanged(
                         "org.mpris.MediaPlayer2.Player",
@@ -664,35 +667,35 @@ class MPRISPlayer(dbus.service.Object):
 
     @dbus.service.method("org.freedesktop.DBus.Properties", in_signature="s", out_signature="a{sv}")
     def GetAll(self, interface: str):
-        if interface == "org.mpris.MediaPlayer2.Player":
-            props = {
-                "PlaybackStatus": dbus.String(self._playback_status),
-                "Rate": dbus.Double(1.0),
-                "MinimumRate": dbus.Double(1.0),
-                "MaximumRate": dbus.Double(1.0),
-                "CanPlay": dbus.Boolean(True),
-                "CanPause": dbus.Boolean(True),
-                "CanStop": dbus.Boolean(True),
-                "CanGoNext": dbus.Boolean(True),
-                "CanGoPrevious": dbus.Boolean(True),
-                "CanSeek": dbus.Boolean(True),
-                "CanChangeVolume": dbus.Boolean(True),
-                "CanControl": dbus.Boolean(True),
-                "Shuffle": dbus.Boolean(self._shuffle),
-                "LoopStatus": dbus.String(self._loop_status),
-                "Volume": dbus.Double(self._volume),
-                "Position": dbus.Int64(self._position * 1000000),
-                "Metadata": dbus.Dictionary(self._build_metadata(), signature="sv"),
-            }
-            return dbus.Dictionary(props, signature="sv")
-        elif interface == "org.mpris.MediaPlayer2":
-            props = {
-                "Identity": dbus.String("YTMDesktop MPRIS Bridge"),
-                "DesktopEntry": dbus.String("youtube-music-desktop-app"),
-                "SupportedUriSchemes": dbus.Array(["https"], signature="s"),
-                "SupportedMimeTypes": dbus.Array([], signature="s"),
-            }
-            return dbus.Dictionary(props, signature="sv")
+        with self._state_lock:
+            if interface == "org.mpris.MediaPlayer2.Player":
+                props = {
+                    "PlaybackStatus": dbus.String(self._playback_status),
+                    "Rate": dbus.Double(1.0),
+                    "MinimumRate": dbus.Double(1.0),
+                    "MaximumRate": dbus.Double(1.0),
+                    "CanPlay": dbus.Boolean(True),
+                    "CanPause": dbus.Boolean(True),
+                    "CanStop": dbus.Boolean(True),
+                    "CanGoNext": dbus.Boolean(True),
+                    "CanGoPrevious": dbus.Boolean(True),
+                    "CanSeek": dbus.Boolean(True),
+                    "CanChangeVolume": dbus.Boolean(True),
+                    "CanControl": dbus.Boolean(True),
+                    "Shuffle": dbus.Boolean(self._shuffle),
+                    "LoopStatus": dbus.String(self._loop_status),
+                    "Volume": dbus.Double(self._volume),
+                    "Position": dbus.Int64(self._position * 1000000),
+                    "Metadata": dbus.Dictionary(self._build_metadata(), signature="sv"),
+                }
+                return dbus.Dictionary(props, signature="sv")
+            elif interface == "org.mpris.MediaPlayer2":
+                props = {
+                    "Identity": dbus.String("YTMDesktop MPRIS Bridge"),
+                    "SupportedUriSchemes": dbus.Array(["https"], signature="s"),
+                    "SupportedMimeTypes": dbus.Array([], signature="s"),
+                }
+                return dbus.Dictionary(props, signature="sv")
         return dbus.Dictionary(signature="sv")
 
     @dbus.service.signal("org.freedesktop.DBus.Properties", signature="sa{sv}as")
@@ -700,9 +703,7 @@ class MPRISPlayer(dbus.service.Object):
         pass
 
     def _send_command(self, command: dict):
-        # Get fresh token before each command
         token = self._get_token()
-
         headers = {}
         if token:
             headers["Authorization"] = token
@@ -754,7 +755,6 @@ def main():
 
     player = MPRISPlayer(bus_name, args.port, mainloop=mainloop)
 
-    # Force polling mode if requested
     if args.poll:
         player._use_websocket = False
         threading.Thread(target=player._poll_track_info, daemon=True).start()
@@ -765,7 +765,10 @@ def main():
 
     def signal_handler(sig, frame):
         logger.info("Shutting down...")
-        if player._sio:
+        # Cancel pending volume debounce timer
+        if player._volume_debounce_timer:
+            GLib.source_remove(player._volume_debounce_timer)
+        if player._sio and player._sio.connected:
             try:
                 player._sio.disconnect()
             except Exception:
